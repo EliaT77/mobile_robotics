@@ -1,0 +1,63 @@
+# --- Repository Git esterni (annidati) ---
+BenchMARL/
+mujoco_menagerie/
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# --- Ambienti virtuali ---
+.env
+.venv/
+env/
+venv/
+ENV/
+
+# --- VS Code & Editor ---
+.vscode/
+*.swp
+*.swo
+*~
+
+# --- Sistema Operativo ---
+.DS_Store
+Thumbs.db
+
+# --- Log di training (i checkpoint .pt/.pth/.ckpt restano inclusi) ---
+logs/
+outputs/
+multirun/
+wandb/
+*.log
+events.out.tfevents.*
+
+# --- File temporanei LaTeX ---
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.out
+*.synctex.gz
+*.toc
