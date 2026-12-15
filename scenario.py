@@ -61,6 +61,9 @@ class QuadrupedCoordinatorMarlEnv(EnvBase):
             if self.model.geom_type[i] == mujoco.mjtGeom.mjGEOM_CYLINDER:
                 self.model.geom_type[i] = mujoco.mjtGeom.mjGEOM_CAPSULE
 
+        # Locate front-left and front-right foot geoms/bodies for obstacle clearance reward
+        self._front_foot_source, self._front_foot_ids = self._resolve_front_foot_ids()
+
         # Cache heightfield metadata for O(1) terrain elevation lookups
         self.has_hfield = self.model.nhfield > 0
         if self.has_hfield:
@@ -92,6 +95,7 @@ class QuadrupedCoordinatorMarlEnv(EnvBase):
         self._qpos_buf = np.zeros((self.num_envs, self.model.nq), dtype=np.float32)
         self._qvel_buf = np.zeros((self.num_envs, self.model.nv), dtype=np.float32)
         self._ctrl_buf = np.zeros((self.num_envs, 12), dtype=np.float32)
+        self._front_feet_pos_buf = np.zeros((self.num_envs, 2, 3), dtype=np.float32)
 
         # GPU State & Command Tensors: [v_x^ref, v_y^ref, w_z^ref, z_ref]
         self.commands = torch.zeros((self.num_envs, 4), dtype=torch.float32, device=self.device)
@@ -112,6 +116,26 @@ class QuadrupedCoordinatorMarlEnv(EnvBase):
 
         if seed is not None:
             self._set_seed(seed)
+
+    def _resolve_front_foot_ids(self) -> tuple[str, list[int]]:
+        """Resolves MuJoCo IDs for the Front-Left (LF/FL) and Front-Right (RF/FR) feet."""
+        candidate_pairs = [
+            ("LF_FOOT", "RF_FOOT"),
+            ("FL_FOOT", "FR_FOOT"),
+            ("LF_foot", "RF_foot"),
+            ("LF_SHANK", "RF_SHANK"),
+        ]
+        for obj_type, attr_name in [
+            (mujoco.mjtObj.mjOBJ_SITE, "site_xpos"),
+            (mujoco.mjtObj.mjOBJ_GEOM, "geom_xpos"),
+            (mujoco.mjtObj.mjOBJ_BODY, "xpos"),
+        ]:
+            for left_name, right_name in candidate_pairs:
+                lid = mujoco.mj_name2id(self.model, obj_type, left_name)
+                rid = mujoco.mj_name2id(self.model, obj_type, right_name)
+                if lid != -1 and rid != -1:
+                    return attr_name, [lid, rid]
+        raise ValueError("Could not find front foot geoms/sites/bodies (e.g. LF_FOOT, RF_FOOT) in MuJoCo XML.")
 
     def _get_ground_height_np(self, x: float, y: float) -> float:
         """Returns terrain height z_ground(x, y) in meters (0.0 on flat plane scenes)."""
@@ -315,17 +339,24 @@ class QuadrupedCoordinatorMarlEnv(EnvBase):
         target_joint_pos = self.q_homing + modulated_leg_actions * self.action_scale
         self._ctrl_buf[:] = target_joint_pos.detach().cpu().numpy()
 
+        foot_attr = self._front_foot_source
+        fl_id, fr_id = self._front_foot_ids
+
         def _step_env(i):
             d = self.datas[i]
             d.ctrl[:] = self._ctrl_buf[i]
             mujoco.mj_step(self.model, d, nstep=self.decimation)
             self._qpos_buf[i] = d.qpos
             self._qvel_buf[i] = d.qvel
+            xpos_arr = getattr(d, foot_attr)
+            self._front_feet_pos_buf[i, 0] = xpos_arr[fl_id]
+            self._front_feet_pos_buf[i, 1] = xpos_arr[fr_id]
 
         list(self.executor.map(_step_env, range(self.num_envs)))
 
         qpos = torch.from_numpy(self._qpos_buf).to(self.device)
         qvel = torch.from_numpy(self._qvel_buf).to(self.device)
+        front_feet_pos = torch.from_numpy(self._front_feet_pos_buf).to(self.device)  # (B, 2, 3)
 
         self.step_counts += 1
 
@@ -333,6 +364,7 @@ class QuadrupedCoordinatorMarlEnv(EnvBase):
         if has_nan.any():
             qpos = qpos.nan_to_num(nan=0.0)
             qvel = qvel.nan_to_num(nan=0.0)
+            front_feet_pos = front_feet_pos.nan_to_num(nan=0.0)
             qpos[has_nan, 3] = 1.0
 
         obs, roll, pitch, lin_vel_body, scan_rel, z_ground_center = self._build_obs_and_state(qpos, qvel)
@@ -345,6 +377,13 @@ class QuadrupedCoordinatorMarlEnv(EnvBase):
         z_front = scan_grid[:, 3, :].mean(dim=-1)  # x = +0.50m
         z_back = scan_grid[:, 0, :].mean(dim=-1)   # x = -0.40m
         terrain_pitch = -torch.atan2(z_front - z_back, torch.tensor(0.90, device=self.device))
+
+        # Front foot clearance above local floor: z_foot - z_ground(x_foot, y_foot)
+        z_ground_front_feet = self._get_ground_height_torch(front_feet_pos[..., 0:2])  # (B, 2)
+        front_feet_clearance = front_feet_pos[..., 2] - z_ground_front_feet            # (B, 2)
+
+        # Max positive obstacle/step elevation in the front scan rows (x = +0.20m, +0.50m)
+        front_obstacle_height = scan_grid[:, 2:4, :].reshape(self.num_envs, -1).max(dim=-1).values.clamp(min=0.0)
 
         unhealthy = (
             has_nan
@@ -365,6 +404,8 @@ class QuadrupedCoordinatorMarlEnv(EnvBase):
             roll=roll,
             pitch=pitch,
             terrain_pitch=terrain_pitch,
+            front_feet_clearance=front_feet_clearance,
+            front_obstacle_height=front_obstacle_height,
             raw_actions=raw_actions,
             coord_action=coord_action,
             unhealthy=unhealthy,
@@ -399,6 +440,8 @@ class QuadrupedCoordinatorMarlEnv(EnvBase):
         roll: torch.Tensor,
         pitch: torch.Tensor,
         terrain_pitch: torch.Tensor,
+        front_feet_clearance: torch.Tensor,
+        front_obstacle_height: torch.Tensor,
         raw_actions: torch.Tensor,
         coord_action: torch.Tensor,
         unhealthy: torch.Tensor,
@@ -406,6 +449,7 @@ class QuadrupedCoordinatorMarlEnv(EnvBase):
         """
         Single shared team reward (Shape: (B,)).
         Pitch penalty is slope-compensated so climbing/descending stairs is not penalized.
+        Includes a normalized front-foot obstacle clearance penalty in [0, 1).
         """
         v_xy_err_sq = torch.sum((self.commands[:, 0:2] - lin_vel_body[:, 0:2]) ** 2, dim=-1)
         r_lin_vel = torch.exp(-v_xy_err_sq / 0.25)
@@ -428,6 +472,14 @@ class QuadrupedCoordinatorMarlEnv(EnvBase):
 
         p_action_rate = 1.0 - torch.exp(-torch.sum((raw_actions - self.prev_actions) ** 2, dim=(-1, -2)) / 5.0)
 
+        # Normalized front-leg obstacle clearance penalty in [0, 1):
+        # Active when a positive obstacle/step (> 2 cm) is detected in the front height-scan.
+        # Penalizes front feet whose z-height above the floor falls short of (obstacle_height + 5 cm).
+        obstacle_mask = (front_obstacle_height > 0.02).float()
+        target_clearance = ((front_obstacle_height + 0.05).clamp(max=0.30) * obstacle_mask).unsqueeze(-1)
+        clearance_shortfall_sq = (torch.clamp(target_clearance - front_feet_clearance, min=0.0) ** 2).mean(dim=-1)
+        p_front_clearance = 1.0 - torch.exp(-clearance_shortfall_sq / 0.015)
+
         total_reward = (
             2.0 * r_lin_vel
             + 1.0 * r_ang_vel
@@ -436,6 +488,7 @@ class QuadrupedCoordinatorMarlEnv(EnvBase):
             - 1.0 * p_roll_pitch
             - 0.25 * p_pose
             - 0.2 * p_action_rate
+            - 0.8 * p_front_clearance
         )
 
         return torch.where(unhealthy, total_reward - 5.0, total_reward)

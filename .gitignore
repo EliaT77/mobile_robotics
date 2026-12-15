@@ -1,6 +1,7 @@
 # --- Repository Git esterni (annidati) ---
 BenchMARL/
 mujoco_menagerie/
+checkpoints_quadruped_5agents
 
 # --- Python ---
 __pycache__/
